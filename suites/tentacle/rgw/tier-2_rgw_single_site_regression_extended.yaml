@@ -349,6 +349,44 @@ tests:
         config-file-name: test_manual_resharding_without_bucket_delete.yaml
         run-on-haproxy: true
 
+  # Bucket ordered indexing (OBI) - ceph-qe-scripts PR #918
+  # run-on-rgw: OBI YAMLs omit haproxy:true; run-on-haproxy would hit client:80 not :5000
+  - test:
+      name: OBI hashed to ordered reshard
+      desc: Bucket ordered indexing - hashed index to ordered, list count/order/completeness
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_ordered_indexing.py
+        config-file-name: test_obi_hashed_to_ordered.yaml
+        run-on-rgw: true
+
+  - test:
+      name: OBI ordered to hashed reshard
+      desc: Bucket ordered indexing - hashed to ordered then ordered to hashed with no data loss
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_ordered_indexing.py
+        config-file-name: test_obi_ordered_to_hashed.yaml
+        run-on-rgw: true
+
+  - test:
+      name: OBI hashed to hashed traditional reshard
+      desc: Bucket ordered indexing - traditional hashed to hashed reshard still works with OBI
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_ordered_indexing.py
+        config-file-name: test_obi_hashed_to_hashed.yaml
+        run-on-rgw: true
+
+  - test:
+      name: OBI ordered to ordered negative
+      desc: Bucket ordered indexing - ordered to ordered rejected; bucket stays usable
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_ordered_indexing.py
+        config-file-name: test_obi_ordered_to_ordered_negative.yaml
+        run-on-rgw: true
+
 
   # test checksum with awscli v1 and v2
 
