@@ -10,6 +10,22 @@
 #   8 — BZ + documentation verification
 #   10 full — elbencho matrix / Classic baseline comparison (baremetal/perf lab)
 #
+#
+# Upstream refs (ceph/ceph @ umbrella):
+#   Sc6 OBC/LBC knobs — qa/config/crimson_qa_overrides.yaml
+#                       (crimson osd obc lru size: 10)
+#   Sc6 GC/reclaim     — no dedicated crimson-rados/rgw suite; use
+#                       ceph-qe-scripts GC / orphan / bucket-check
+#   Sc7 notifications  — qa/suites/rgw/notifications/tasks/kafka (Kafka)
+#                       qa/suites/rgw/notifications/tasks/http (HTTP;
+#                       teuthology notification-tests — not in qe-scripts)
+#   Sc7 dedup          — qa/suites/rgw/dedup/tasks/test_dedup.yaml
+#                       (replicated pools only; EC disabled upstream)
+#   Sc9/10 scale       — net-new downstream (no upstream RGW scale suite;
+#                       crimson-rados/perf is RADOS fio/radosbench only)
+# Backend matrix       — qa/objectstore_crimson/{crimson_bluestore,
+#                       seastore/segmented$, seastore/rbm$}
+#
 # conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
 # Runtime: --custom-config crimson=true
 #
@@ -194,8 +210,9 @@ tests:
           - node5:80
 
   # -------------------------------------------------------------------------
-  # Scenario 6 — GC + space reclaim (+ SeaStore LBC stress when LRU tuned)
-  # VM-feasible automation from the testplan (not the full 1M+ soak).
+  # Scenario 6 — GC + space reclaim + LBC stress
+  # Upstream umbrella: qa/config/crimson_qa_overrides.yaml (obc lru size: 10).
+  # GC/orphan via qe-scripts (no dedicated crimson-rados/rgw GC suite on umbrella).
   # -------------------------------------------------------------------------
 
   - test:
@@ -314,8 +331,9 @@ tests:
         config-file-name: test_Mbuckets_with_Nobjects_delete.yaml
 
   # -------------------------------------------------------------------------
-  # Scenario 7 — S3 notifications (Kafka) + data deduplication
-  # HTTP push endpoint suite is upstream teuthology-only; Kafka covers VM gate.
+  # Scenario 7 — S3 notifications + dedup
+  # Upstream umbrella: qa/suites/rgw/notifications/tasks/{kafka,http}
+  #   + qa/suites/rgw/dedup. HTTP=notification-tests (teuthology-only); Kafka+dedup via qe-scripts.
   # -------------------------------------------------------------------------
 
   - test:
