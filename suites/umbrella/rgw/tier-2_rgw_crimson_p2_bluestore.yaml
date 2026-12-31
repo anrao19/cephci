@@ -1,0 +1,611 @@
+# Crimson RGW P2 suite — BlueStore + LVM (Umbrella)
+#
+# Testplan: [Testplan][10.0] crimson: RGW Support
+# VM-automated P2 coverage:
+#   11 — Stress + thrash under load (COSBench hybrid + OSD stop/start,
+#        concurrent create/MPU/delete, MPU-under-thrash, bucket-check)
+#        Scaled for VMs — not full 1M–5M / thrashosds 1200s soak
+#   12.1 — OSD stop/restart under active RGW I/O
+#   12.2A — OSD replace/re-add under RGW I/O
+# Not in this VM suite:
+#   12.2B — host drain/remove/re-add (needs larger multi-node conf)
+#
+#
+# Upstream refs (ceph/ceph @ umbrella):
+#   Sc11 thrash        — qa/suites/rgw/thrash/
+#                       thrasher/default.yaml (thrashosds timeout=1200,
+#                       op_delay=30, chance_pgnum_grow/shrink=1)
+#                       workload/rgw_multipart_upload.yaml
+#                       workload/rgw_s3tests.yaml
+#                       + layer crimson via qa/config/crimson_qa_overrides.yaml
+#   Sc11 RADOS thrash  — qa/suites/crimson-rados/thrash/ (RADOS-level;
+#                       adapted here as orch daemon stop/start under RGW I/O)
+#   Sc12 durability    — net-new cephadm orch lifecycle under RGW I/O
+#                       (stop/start + OSD replace); no dedicated upstream
+#                       crimson-rgw durability suite on umbrella
+# Backend matrix       — qa/objectstore_crimson/{crimson_bluestore,
+#                       seastore/segmented$}
+#
+# conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
+# Runtime: --custom-config crimson=true
+#
+# Related: tier-2_rgw_crimson_p1_bluestore.yaml (P1)
+#          tier-2_rgw_crimson_p2_seastore.yaml
+
+tests:
+
+  - test:
+      name: setup install pre-requisites
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: RHCS deploy cluster using cephadm
+      desc: Bootstrap, add hosts, and deploy mgr/mon (OSDs applied after Crimson prep).
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      polarion-id: CEPH-83573713
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                registry-url: registry.redhat.io
+                mon-ip: node1
+                initial-dashboard-password: admin@123
+                dashboard-password-noupdate: true
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: Setup Crimson pre-requisites
+      desc: Enable Crimson flags and set crimson_cpu_num before OSD deploy
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        setup-crimson-pre-req: true
+        crimson_cpu_num: 1
+        crimson_bluestore_num_threads: 6
+
+  - test:
+      name: Deploy Crimson OSDs with BlueStore LVM
+      desc: osd_type=crimson objectstore=bluestore method=lvm
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - device
+                - ls
+                - --refresh
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: crimson_bluestore_lvm
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+                    osd_type: crimson
+                    objectstore: bluestore
+                    method: lvm
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - ps
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - stat
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - tree
+          - config:
+              command: shell
+              args:
+                - ceph-volume
+                - lvm
+                - list
+
+  - test:
+      name: RGW Service deployment
+      desc: Deploy RGW service on nodes labeled rgw
+      module: test_cephadm.py
+      polarion-id: CEPH-83574728
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  label: rgw
+                  nodes:
+                    - node3
+                    - node4
+                    - node5
+
+  - test:
+      name: Configure client
+      desc: Configure the RGW client system
+      module: test_client.py
+      polarion-id: CEPH-83573758
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+        git_clone: true
+        git_node_role: rgw
+
+  # verify-crimson-osds uses client_exec (ceph CLI on client node)
+  - test:
+      name: Verify Crimson OSD metadata
+      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=bluestore
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: bluestore
+
+  - test:
+      name: Configure HAproxy
+      desc: Configure HAproxy on the client node
+      module: haproxy.py
+      abort-on-fail: true
+      config:
+        haproxy_clients:
+          - node6
+        rgw_endpoints:
+          - node3:80
+          - node4:80
+          - node5:80
+
+  # -------------------------------------------------------------------------
+  # Baseline I/O before P2 chaos
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: Baseline M buckets with N objects
+      desc: Pre-P2 sanity I/O on Crimson RGW
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects.yaml
+
+  - test:
+      name: Pre-populate objects for thrash
+      desc: Scenario 11 — seed objects before OSD thrash (VM-scaled, not 1M)
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+        timeout: 7200
+
+  # -------------------------------------------------------------------------
+  # Scenario 11 — Stress + thrash under load (VM-scaled)
+  # Upstream umbrella: qa/suites/rgw/thrash (thrashosds + multipart/s3tests workloads)
+  #   and qa/suites/crimson-rados/thrash. Full 1M–5M / thrashosds=1200s soak = baremetal.
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: Deploy COSBench for thrash load
+      desc: Scenario 11 — COSBench on client for sustained S3 load
+      module: cosbench.py
+      abort-on-fail: false
+      config:
+        controllers:
+          - node6
+        drivers:
+          count: 1
+          hosts:
+            - node6
+
+  - test:
+      name: COSBench hybrid under OSD thrash
+      desc: Scenario 11 — hybrid S3 load in parallel with OSD stop/start cycles
+      module: test_parallel.py
+      polarion-id: CEPH-83575831
+      abort-on-fail: false
+      parallel:
+        - test:
+            name: cosbench hybrid during thrash
+            desc: sustained hybrid workload
+            module: push_cosbench_workload.py
+            abort-on-fail: false
+            config:
+              controllers:
+                - node6
+              drivers:
+                - node6
+              fill_percent: 5
+              workload_type: hybrid
+              bucket_prefix: crimson-p2-thrash-
+              run_time: 600
+        - test:
+            name: OSD stop/start thrash cycles
+            desc: stop/start Crimson OSDs while S3 load runs
+            module: test_cephadm.py
+            abort-on-fail: false
+            config:
+              steps:
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 30
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - stop
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 60
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - start
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 90
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - stop
+                      - osd.1
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 60
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - start
+                      - osd.1
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 90
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - -s
+
+  - test:
+      name: Concurrent upload and delete stress
+      desc: Scenario 11 — parallel create + delete (VM-scaled stand-in for 5M soak)
+      module: test_parallel.py
+      polarion-id: CEPH-9789,CEPH-14237
+      parallel:
+        - test:
+            name: concurrent upload
+            desc: s5cmd/Mbuckets create under stress
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects.yaml
+              timeout: 3600
+        - test:
+            name: concurrent multipart
+            desc: MPU under concurrent stress
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
+              timeout: 3600
+        - test:
+            name: concurrent delete
+            desc: delete path under concurrent stress
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_delete.yaml
+              timeout: 3600
+
+  - test:
+      name: MPU under OSD thrash
+      desc: Scenario 11 — multipart upload while an OSD is stopped/started
+      module: test_parallel.py
+      polarion-id: CEPH-9801
+      abort-on-fail: false
+      parallel:
+        - test:
+            name: MPU during OSD thrash
+            desc: multipart I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
+              timeout: 3600
+        - test:
+            name: stop/start osd during MPU
+            desc: thrash one OSD during MPU
+            module: test_cephadm.py
+            abort-on-fail: false
+            config:
+              steps:
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 20
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - stop
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 45
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - start
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 60
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - -s
+
+  - test:
+      name: Post-thrash bucket check
+      desc: Scenario 11 — bucket-check / orphan coverage after thrash
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574832
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_bucket_check_fix.yaml
+
+  - test:
+      name: Post-thrash orphan-list
+      desc: Scenario 11 — rgw-orphan-list after thrash/delete
+      module: sanity_rgw.py
+      polarion-id: CEPH-83614243
+      config:
+        cephadm: true
+        install_common: false
+        script-name: test_rgw_orphan_list.py
+        config-file-name: test_rgw_orphan_list.yaml
+
+  - test:
+      name: Post-thrash cluster health
+      desc: Scenario 11 — expect cluster recoverable after OSD thrash
+      module: test_cephadm.py
+      abort-on-fail: false
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - -s
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - tree
+
+  # -------------------------------------------------------------------------
+  # Scenario 12.1 — Crimson OSD stop & restart under active RGW I/O
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: OSD stop/restart under active RGW I/O
+      desc: Scenario 12.1 — graceful orch daemon stop/start while S3 I/O runs
+      module: test_parallel.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: false
+      parallel:
+        - test:
+            name: RGW I/O during OSD stop/start
+            desc: continuous download/verify I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+              timeout: 3600
+        - test:
+            name: graceful OSD stop then start
+            desc: ceph orch daemon stop/start under load
+            module: test_cephadm.py
+            abort-on-fail: false
+            config:
+              steps:
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 30
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - stop
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - osd
+                      - tree
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 90
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - orch
+                      - daemon
+                      - start
+                      - osd.0
+                - config:
+                    command: shell
+                    args:
+                      - bash
+                      - -c
+                      - sleep 120
+                - config:
+                    command: shell
+                    args:
+                      - ceph
+                      - -s
+
+  - test:
+      name: Post 12.1 integrity I/O
+      desc: Scenario 12.1 — verify S3 I/O after OSD restart
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+        timeout: 3600
+
+  # -------------------------------------------------------------------------
+  # Scenario 12.2A — Remove and re-add Crimson OSD (device lifecycle)
+  # 12.2B host drain/remove needs >=4 dedicated OSD-only nodes — skipped on
+  # current tier-1_rgw_crimson.yaml topology.
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: OSD replace/re-add under RGW I/O
+      desc: Scenario 12.2A — OSD replace (zap/re-add) while S3 I/O runs
+      module: test_parallel.py
+      polarion-id: CEPH-83572702
+      abort-on-fail: false
+      parallel:
+        - test:
+            name: RGW I/O during OSD replace
+            desc: S3 I/O during device lifecycle
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects.yaml
+              timeout: 7200
+        - test:
+            name: replace OSD retaining ID
+            desc: test_osd_replacement under Crimson
+            module: test_osd_replacement.py
+            abort-on-fail: false
+            config:
+              timeout: 7200
+
+  - test:
+      name: Post 12.2A verify Crimson OSD metadata
+      desc: Scenario 12.2A — OSDs still report expected Crimson objectstore
+      module: rados_prep.py
+      abort-on-fail: false
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: bluestore
+
+  - test:
+      name: Post durability integrity I/O
+      desc: Final S3 integrity after P2 durability steps
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+        timeout: 3600
