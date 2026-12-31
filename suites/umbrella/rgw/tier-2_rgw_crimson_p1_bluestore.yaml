@@ -1,20 +1,20 @@
 # Crimson RGW P1 functional suite — BlueStore + LVM (Umbrella)
 #
 # Testplan: [Testplan][10.0] crimson: RGW Support
-# P1 scenarios covered (automated):
-#   6 — GC + space reclaim (LargeObjGet GC, GC+reshard, s3cmd large-object GC,
-#       bucket-check; LBC LRU stress is SeaStore-primary — still run GC here)
-#   7 — S3 notifications (Kafka) + data dedup (replicated Crimson pools)
-#   9 — Scale object count / concurrent clients (s5cmd + elevated Mbuckets)
-# Not automated here:
-#   8 — BZ + documentation verification (manual)
-#   10 — Throughput/IOPS (elbencho/cosbench) — baremetal / perf lab follow-up
+# VM-automated P1 coverage:
+#   6 — GC + reclaim + OBC LRU stress + orphan-list
+#   7 — Kafka notifications (persistent + non-persistent) + dedup
+#   9 — s5cmd + parallel concurrent Mbuckets (not full 10M/1B soak)
+#   10 — COSBench fill/hybrid smoke (not full elbencho size/thread matrix)
+# Manual / out of scope for this VM suite:
+#   8 — BZ + documentation verification
+#   10 full — elbencho matrix / Classic baseline comparison (baremetal/perf lab)
 #
 # conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
 # Runtime: --custom-config crimson=true
 #
-# Related P0 deploy/sanity: tier-1_rgw_crimson_bluestore.yaml
-# Related P1 SeaStore: tier-2_rgw_crimson_p1_seastore.yaml
+# Related: tier-1_rgw_crimson_bluestore.yaml (deploy/sanity)
+#          tier-2_rgw_crimson_p1_seastore.yaml
 
 tests:
 
@@ -195,6 +195,7 @@ tests:
 
   # -------------------------------------------------------------------------
   # Scenario 6 — GC + space reclaim (+ SeaStore LBC stress when LRU tuned)
+  # VM-feasible automation from the testplan (not the full 1M+ soak).
   # -------------------------------------------------------------------------
 
   - test:
@@ -234,6 +235,17 @@ tests:
         config-file-name: test_bucket_check_fix.yaml
 
   - test:
+      name: RGW orphan-list utility
+      desc: Scenario 6 — rgw-orphan-list consistency after deletes/GC
+      module: sanity_rgw.py
+      polarion-id: CEPH-83614243
+      config:
+        cephadm: true
+        install_common: false
+        script-name: test_rgw_orphan_list.py
+        config-file-name: test_rgw_orphan_list.yaml
+
+  - test:
       name: Large object GC via s3cmd
       desc: Scenario 6 — s3cmd large-object GC on Crimson RGW
       module: sanity_rgw.py
@@ -245,7 +257,7 @@ tests:
 
   - test:
       name: GC with resharding, no PUT failure
-      desc: Scenario 6 — GC + reshard under load on Crimson
+      desc: Scenario 6 — GC + reshard under load on Crimson (long-running VM OK)
       module: sanity_rgw.py
       polarion-id: CEPH-83574873
       abort-on-fail: false
@@ -256,7 +268,7 @@ tests:
 
   - test:
       name: GC with resharding on a versioned bucket
-      desc: Scenario 6 — versioned GC + reshard on Crimson
+      desc: Scenario 6 — versioned GC + reshard on Crimson (long-running VM OK)
       module: sanity_rgw.py
       polarion-id: CEPH-83574873
       abort-on-fail: false
@@ -276,7 +288,7 @@ tests:
 
   - test:
       name: LBC stress I/O after OBC LRU shrink
-      desc: Scenario 6 — concurrent PUT/MPU/download to exercise OBC LRU evictions
+      desc: Scenario 6 — concurrent PUT/download to exercise OBC LRU evictions
       module: sanity_rgw.py
       polarion-id: CEPH-9789,CEPH-9801
       config:
@@ -292,8 +304,18 @@ tests:
         script-name: test_Mbuckets_with_Nobjects.py
         config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
 
+  - test:
+      name: LBC stress delete after OBC LRU shrink
+      desc: Scenario 6 — delete path under small OBC LRU (GC/reclaim pressure)
+      module: sanity_rgw.py
+      polarion-id: CEPH-14237
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_delete.yaml
+
   # -------------------------------------------------------------------------
   # Scenario 7 — S3 notifications (Kafka) + data deduplication
+  # HTTP push endpoint suite is upstream teuthology-only; Kafka covers VM gate.
   # -------------------------------------------------------------------------
 
   - test:
@@ -321,7 +343,7 @@ tests:
         config-file-name: test_bucket_notification_kafka_broker_persistent_copy.yaml
 
   - test:
-      name: Kafka notify multipart upload events
+      name: Kafka notify multipart upload events (persistent broker)
       desc: Scenario 7 — Kafka MPU completion events on Crimson
       module: sanity_rgw.py
       polarion-id: CEPH-83574798
@@ -329,6 +351,26 @@ tests:
         run-on-rgw: true
         script-name: test_bucket_notifications.py
         config-file-name: test_bucket_notification_kafka_broker_persistent_multipart.yaml
+
+  - test:
+      name: Kafka notify put/delete (non-persistent broker)
+      desc: Scenario 7 — non-persistent Kafka put/delete on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574798
+      config:
+        run-on-rgw: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_bucket_notification_kafka_broker_delete.yaml
+
+  - test:
+      name: Kafka notify multipart (non-persistent broker)
+      desc: Scenario 7 — non-persistent Kafka MPU events on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574798
+      config:
+        run-on-rgw: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_bucket_notification_kafka_broker_multipart.yaml
 
   - test:
       name: Empty bucket notification cleanup
@@ -355,8 +397,8 @@ tests:
         timeout: 10800
 
   # -------------------------------------------------------------------------
-  # Scenario 9 — Scale object count + concurrent clients (CI-feasible gate)
-  # Full 10M/1B soak is extended/best-effort — not required for this suite gate.
+  # Scenario 9 — Scale object count + concurrent clients (VM gate)
+  # Full 10M/1B soak remains extended/best-effort outside this suite.
   # -------------------------------------------------------------------------
 
   - test:
@@ -370,11 +412,89 @@ tests:
         timeout: 7200
 
   - test:
-      name: Elevated M buckets with N objects (concurrency gate)
-      desc: Scenario 9 — multi-bucket I/O standing in for concurrent-client gate
-      module: sanity_rgw.py
-      polarion-id: CEPH-9789
+      name: Concurrent client I/O (parallel Mbuckets)
+      desc: Scenario 9 — parallel create/download/delete/MPU as concurrency gate
+      module: test_parallel.py
+      polarion-id: CEPH-9789,CEPH-9801,CEPH-14237
+      parallel:
+        - test:
+            name: parallel Mbuckets create
+            desc: concurrent create I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects.yaml
+              timeout: 3600
+        - test:
+            name: parallel Mbuckets download
+            desc: concurrent download I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+              timeout: 3600
+        - test:
+            name: parallel Mbuckets multipart
+            desc: concurrent MPU I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
+              timeout: 3600
+        - test:
+            name: parallel Mbuckets delete
+            desc: concurrent delete I/O
+            module: sanity_rgw.py
+            config:
+              script-name: test_Mbuckets_with_Nobjects.py
+              config-file-name: test_Mbuckets_with_Nobjects_delete.yaml
+              timeout: 3600
+
+  # -------------------------------------------------------------------------
+  # Scenario 10 — Throughput smoke on VM (not full elbencho matrix)
+  # Full size/thread matrix stays baremetal/perf-lab. Cosbench fill+hybrid
+  # on the client node is the VM-feasible smoke gate.
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: Deploy COSBench on client
+      desc: Scenario 10 — install COSBench controller/driver on client (VM smoke)
+      module: cosbench.py
+      abort-on-fail: false
       config:
-        script-name: test_Mbuckets_with_Nobjects.py
-        config-file-name: test_Mbuckets_with_Nobjects.yaml
-        timeout: 7200
+        controllers:
+          - node6
+        drivers:
+          count: 1
+          hosts:
+            - node6
+
+  - test:
+      name: COSBench fill smoke
+      desc: Scenario 10 — small fill workload against Crimson RGW (VM smoke)
+      module: push_cosbench_workload.py
+      polarion-id: CEPH-83574428
+      abort-on-fail: false
+      config:
+        controllers:
+          - node6
+        drivers:
+          - node6
+        fill_percent: 5
+        bucket_prefix: crimson-p1-bkt-
+
+  - test:
+      name: COSBench hybrid smoke
+      desc: Scenario 10 — short hybrid read/write/delete mix (VM smoke)
+      module: push_cosbench_workload.py
+      polarion-id: CEPH-83575831
+      abort-on-fail: false
+      config:
+        controllers:
+          - node6
+        drivers:
+          - node6
+        fill_percent: 5
+        workload_type: hybrid
+        bucket_prefix: crimson-p1-bkt-
+        run_time: 300
