@@ -1,0 +1,379 @@
+# Crimson RGW P1 functional suite — SeaStore + LVM (Umbrella)
+#
+# Testplan: [Testplan][10.0] crimson: RGW Support
+# P1 scenarios covered (automated):
+#   6 — GC + space reclaim + SeaStore LBC stress (OBC LRU=10 + I/O)
+#   7 — S3 notifications (Kafka) + data dedup (replicated pools only)
+#   9 — Scale object count / concurrent clients (s5cmd + elevated Mbuckets;
+#       full 10M/1B soak is extended/best-effort outside this suite)
+# Not automated here:
+#   8 — BZ + documentation verification (manual)
+#   10 — Throughput/IOPS (elbencho/cosbench) — baremetal / perf lab follow-up
+#
+# conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
+# Runtime: --custom-config crimson=true
+#
+# Related P0 deploy/sanity: tier-1_rgw_crimson_seastore.yaml
+# Related P1 BlueStore: tier-2_rgw_crimson_p1_bluestore.yaml
+
+tests:
+
+  - test:
+      name: setup install pre-requisites
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: RHCS deploy cluster using cephadm
+      desc: Bootstrap, add hosts, and deploy mgr/mon (OSDs applied after Crimson prep).
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      polarion-id: CEPH-83573713
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                registry-url: registry.redhat.io
+                mon-ip: node1
+                initial-dashboard-password: admin@123
+                dashboard-password-noupdate: true
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: Setup Crimson pre-requisites
+      desc: Enable Crimson flags and set crimson_cpu_num before OSD deploy
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        setup-crimson-pre-req: true
+        crimson_cpu_num: 1
+
+  - test:
+      name: Deploy Crimson OSDs with SeaStore LVM
+      desc: osd_type=crimson objectstore=seastore method=lvm
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - device
+                - ls
+                - --refresh
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: crimson_seastore_lvm
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+                    osd_type: crimson
+                    objectstore: seastore
+                    method: lvm
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - ps
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - stat
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - tree
+          - config:
+              command: shell
+              args:
+                - ceph-volume
+                - lvm
+                - list
+
+  - test:
+      name: RGW Service deployment
+      desc: Deploy RGW service on nodes labeled rgw
+      module: test_cephadm.py
+      polarion-id: CEPH-83574728
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  label: rgw
+                  nodes:
+                    - node3
+                    - node4
+                    - node5
+
+  - test:
+      name: Configure client
+      desc: Configure the RGW client system
+      module: test_client.py
+      polarion-id: CEPH-83573758
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+        git_clone: true
+        git_node_role: rgw
+
+  # verify-crimson-osds uses client_exec (ceph CLI on client node)
+  - test:
+      name: Verify Crimson OSD metadata
+      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=seastore
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: seastore
+
+  - test:
+      name: Configure HAproxy
+      desc: Configure HAproxy on the client node
+      module: haproxy.py
+      abort-on-fail: true
+      config:
+        haproxy_clients:
+          - node6
+        rgw_endpoints:
+          - node3:80
+          - node4:80
+          - node5:80
+
+  # -------------------------------------------------------------------------
+  # Scenario 6 — GC + space reclaim (+ SeaStore LBC stress when LRU tuned)
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: Tune Crimson OBC LRU for LBC stress
+      desc: Set crimson_osd_obc_lru_size=10 to force OBC evictions (Scenario 6 LBC)
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - config
+                - set
+                - osd
+                - crimson_osd_obc_lru_size
+                - "10"
+
+  - test:
+      name: Large object GET then GC verification
+      desc: Scenario 6 — large object delete path with GC verification on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574831
+      config:
+        script-name: test_LargeObjGet_GC.py
+        config-file-name: test_LargeObjGet_GC.yaml
+        timeout: 7200
+
+  - test:
+      name: Bucket check after object lifecycle
+      desc: Scenario 6 — radosgw-admin bucket check / orphan coverage
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574832
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_bucket_check_fix.yaml
+
+  - test:
+      name: Large object GC via s3cmd
+      desc: Scenario 6 — s3cmd large-object GC on Crimson RGW
+      module: sanity_rgw.py
+      polarion-id: CEPH-83573220
+      config:
+        script-name: ../s3cmd/test_large_object_gc.py
+        config-file-name: ../../s3cmd/configs/test_large_object_gc.yaml
+        timeout: 7200
+
+  - test:
+      name: GC with resharding, no PUT failure
+      desc: Scenario 6 — GC + reshard under load on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574873
+      abort-on-fail: false
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_bucket.yaml
+        timeout: 21600
+
+  - test:
+      name: GC with resharding on a versioned bucket
+      desc: Scenario 6 — versioned GC + reshard on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574873
+      abort-on-fail: false
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_versioned_bucket.yaml
+        timeout: 28800
+
+  - test:
+      name: Bypass GC corruption check (versioned MPU)
+      desc: Scenario 6 — bypass-GC / versioned multipart safety on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574831
+      config:
+        script-name: test_bypass_gc_corruption.py
+        config-file-name: test_bypass_gc_versioned_multipart.yaml
+
+  - test:
+      name: LBC stress I/O after OBC LRU shrink
+      desc: Scenario 6 — concurrent PUT/MPU/download to exercise OBC LRU evictions
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789,CEPH-9801
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+
+  - test:
+      name: LBC stress multipart I/O after OBC LRU shrink
+      desc: Scenario 6 — MPU traffic under small OBC LRU
+      module: sanity_rgw.py
+      polarion-id: CEPH-9801
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
+
+  # -------------------------------------------------------------------------
+  # Scenario 7 — S3 notifications (Kafka) + data deduplication
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: Kafka notify put/delete (persistent broker)
+      desc: Scenario 7 — Kafka ObjectCreated/ObjectRemoved events on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574798,CEPH-83574065
+      config:
+        run-on-rgw: true
+        extra-pkgs:
+          - jdk
+        git_clone_configs_repo: true
+        install_start_kafka: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_bucket_notification_kafka_broker_persistent_delete.yaml
+
+  - test:
+      name: Kafka notify copy events (persistent broker)
+      desc: Scenario 7 — Kafka copy event records on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574085,CEPH-83574695
+      config:
+        run-on-rgw: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_bucket_notification_kafka_broker_persistent_copy.yaml
+
+  - test:
+      name: Kafka notify multipart upload events
+      desc: Scenario 7 — Kafka MPU completion events on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574798
+      config:
+        run-on-rgw: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_bucket_notification_kafka_broker_persistent_multipart.yaml
+
+  - test:
+      name: Empty bucket notification cleanup
+      desc: Scenario 7 — empty bucket notification deletes existing config
+      module: sanity_rgw.py
+      polarion-id: CEPH-83574065
+      config:
+        run-on-rgw: true
+        install_start_kafka: true
+        script-name: test_bucket_notifications.py
+        config-file-name: test_empty_bucket_notification_kafka_broker.yaml
+
+  - test:
+      name: RGW Dedup suite on Crimson (replicated pools)
+      desc: Scenario 7 — dedup pytest suite on replicated Crimson pools (not EC)
+      module: sanity_rgw.py
+      polarion-id: CEPH-83632923
+      abort-on-fail: false
+      config:
+        pytest-results: true
+        test-version: v2
+        script-name: run_dedup_pytest.py
+        config-file-name: test_dedup_all.yaml
+        timeout: 10800
+
+  # -------------------------------------------------------------------------
+  # Scenario 9 — Scale object count + concurrent clients (CI-feasible gate)
+  # Full 10M/1B soak is extended/best-effort — not required for this suite gate.
+  # -------------------------------------------------------------------------
+
+  - test:
+      name: s5cmd basic parallel object ops
+      desc: Scenario 9 — s5cmd create/put/list/delete baseline on Crimson
+      module: sanity_rgw.py
+      polarion-id: CEPH-83573758
+      config:
+        script-name: ../s5cmd/test_s5cmd.py
+        config-file-name: ../../s5cmd/configs/test_s5cmd_basic_op.yaml
+        timeout: 7200
+
+  - test:
+      name: Elevated M buckets with N objects (concurrency gate)
+      desc: Scenario 9 — multi-bucket I/O standing in for concurrent-client gate
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects.yaml
+        timeout: 7200

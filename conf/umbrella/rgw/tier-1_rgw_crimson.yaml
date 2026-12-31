@@ -8,6 +8,8 @@
 #   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml      (BlueStore + LVM)
 #   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore_raw.yaml  (BlueStore + raw)
 #   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore.yaml       (SeaStore + LVM)
+#   - suites/umbrella/rgw/tier-2_rgw_crimson_p1_seastore.yaml     (P1 functional SeaStore)
+#   - suites/umbrella/rgw/tier-2_rgw_crimson_p1_bluestore.yaml    (P1 functional BlueStore)
 # Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 globals:
   - ceph-cluster:
